@@ -1,0 +1,449 @@
+package com.example.airgesture.gesture
+
+import com.example.airgesture.service.AirAccessibilityService
+import com.google.mediapipe.tasks.components.containers.NormalizedLandmark
+import kotlin.math.abs
+import kotlin.math.hypot
+
+class GestureEngine(private val screenW: Float, private val screenH: Float) {
+
+    private enum class Pose { POINT, PALM, FIST, OTHER }
+
+    private val fx = OneEuroFilter()
+    private val fy = OneEuroFilter()
+
+    // Pointer positions from before a pinch started (a pinch moves the fingertip)
+    private val history = ArrayDeque<Triple<Long, Float, Float>>()
+
+    // Pinch (tap)
+    private var pinched = false
+    private var dragging = false
+    private var pinchStartT = 0L
+    private var startX = 0f
+    private var startY = 0f
+    private var anchorX = 0f
+    private var anchorY = 0f
+    private var notPinchFrames = 0
+
+    // Dwell click
+    private var dwellActive = false
+    private var dwellLocked = false
+    private var dwellX = 0f
+    private var dwellY = 0f
+    private var dwellStartT = 0L
+
+    // Open palm = next video, fist = previous video
+    private var pose = Pose.OTHER
+    private var pending = Pose.OTHER
+    private var pendingSince = 0L
+    private var poseStartT = 0L
+    private var poseFired = false
+    private var lastActionT = 0L
+    private var lastActionName = ""
+
+    // Game hand mode
+    private val trail = ArrayDeque<Triple<Long, Float, Float>>()
+    private var lastSwipeT = 0L
+    private var wasGameMode = false
+
+    // How much of the camera view maps to the whole screen
+    private val x0 = 0.15f
+    private val x1 = 0.85f
+    private val y0 = 0.15f
+    private val y1 = 0.75f
+
+    private val pinchOn = 0.30f
+    private val pinchOff = 0.45f
+
+    // The model is believed only when it is at least this sure
+    private val modelTrust = 0.80f
+
+    // A pose must be seen this long (ms) before it is believed
+    private val confirmMs = 250L
+    // Wait this long (ms) before another next or previous
+    private val cooldownMs = 1500L
+    // The dwell ring starts filling after this long (ms) of staying still
+    private val dwellShowMs = 300L
+    // How long the next and previous video swipe takes (ms)
+    private val videoSwipeMs = 320L
+    // A pinch held longer than this is not a tap
+    private val maxTapMs = 2000L
+
+    /** Reads the user's settings and applies them to the pointer filter. */
+    private fun applySettings() {
+        val tremor = AppSettings.tremor.value
+        val minCutoff: Double
+        val beta: Double
+        if (tremor) {
+            // Very steady, for shaking hands
+            minCutoff = 0.4
+            beta = 1.5
+        } else {
+            when (AppSettings.smoothing.value) {
+                0 -> { minCutoff = 2.5; beta = 12.0 }   // Responsive
+                2 -> { minCutoff = 0.8; beta = 4.0 }    // Steady
+                else -> { minCutoff = 1.5; beta = 8.0 } // Balanced
+            }
+        }
+        fx.minCutoff = minCutoff
+        fx.beta = beta
+        fy.minCutoff = minCutoff
+        fy.beta = beta
+    }
+
+    private fun resetDwell(svc: AirAccessibilityService?) {
+        if (dwellActive) {
+            dwellActive = false
+            svc?.setDwellProgress(0f)
+        }
+        dwellLocked = false
+    }
+
+    fun onHand(lm: List<NormalizedLandmark>?, t: Long) {
+        // Always share the hand with the Live preview screen
+        HandState.update(lm)
+        applySettings()
+
+        val holdMs = AppSettings.holdMs.value.toLong()
+        val tremor = AppSettings.tremor.value
+        // How far the whole palm must move, while pinching, before it can count as a scroll
+        val dragThreshold = if (tremor) 0.20f else 0.12f
+
+        val svc = AirAccessibilityService.instance
+        val gameMode = GameSettings.handGame.value
+
+        // Switching modes: clear anything left over and hide the pointer
+        if (gameMode != wasGameMode) {
+            wasGameMode = gameMode
+            trail.clear()
+            history.clear()
+            fx.reset()
+            fy.reset()
+            resetDwell(svc)
+            if (pinched) {
+                pinched = false
+                dragging = false
+                svc?.setPinched(false)
+            }
+            if (gameMode) svc?.hidePointer()
+        }
+
+        if (lm == null || lm.size < 21) {
+            HandState.setGesture("No hand")
+            HandState.setLabels("-", "-", 0f)
+            trail.clear()
+            pose = Pose.OTHER
+            pending = Pose.OTHER
+            if (svc != null) handLost(svc)
+            return
+        }
+
+        if (gameMode) {
+            handleGame(lm, t, svc)
+            return
+        }
+
+        // ---------- What is the hand doing? Rules and the AI model ----------
+        val tip = lm[8]
+        val d = hypot(lm[4].x() - tip.x(), lm[4].y() - tip.y())
+        val scale = hypot(lm[0].x() - lm[9].x(), lm[0].y() - lm[9].y())
+        val ratio = if (scale > 0f) d / scale else 1f
+
+        val rulePose = detectPose(lm)
+        val rulePinch = ratio < pinchOn
+
+        val pred = if (AppSettings.useModel.value) {
+            GestureClassifier.classify(HandState.points.value)
+        } else null
+        val modelLabel = pred?.label
+        val modelSure = pred != null && pred.confidence >= modelTrust
+
+        // Shown on the Live preview screen, so both can be compared
+        HandState.setLabels(
+            rule = when {
+                rulePose == Pose.PALM -> "palm"
+                rulePose == Pose.FIST -> "fist"
+                rulePinch -> "pinch"
+                rulePose == Pose.POINT -> "point"
+                else -> "other"
+            },
+            model = modelLabel ?: "-",
+            confidence = pred?.confidence ?: 0f,
+        )
+
+        // A pinch is caught by the rules OR by the model, so a tap is rarely missed
+        val modelPinch = modelSure && modelLabel == "pinch"
+        val pinchSignal = rulePinch || modelPinch
+        val stillPinching = ratio <= pinchOff || modelPinch
+        val pinching = pinched || pinchSignal
+
+        // The pose used for next and previous video.
+        // While pinching, the hand is never an open palm or a fist:
+        // a pinch with curled fingers looks like a fist to the simple rules.
+        val modelSaysPalmOrFist = modelLabel == "palm" || modelLabel == "fist"
+        val ignoreModel = rulePose == Pose.POINT && modelSaysPalmOrFist
+        val seen = when {
+            pinching -> Pose.POINT
+            modelSure && !ignoreModel -> when (modelLabel) {
+                "palm" -> Pose.PALM
+                "fist" -> Pose.FIST
+                "point", "pinch" -> Pose.POINT
+                else -> Pose.OTHER
+            }
+            else -> rulePose
+        }
+
+        // ---------- Open palm and fist ----------
+        if (seen == pose) {
+            pending = pose
+        } else {
+            if (seen != pending) {
+                pending = seen
+                pendingSince = t
+            }
+            // A pinch takes over at once, the other poses must be held steady first
+            if (pinching || t - pendingSince >= confirmMs) {
+                pose = seen
+                poseStartT = t
+                poseFired = false
+            }
+        }
+
+        if (pose == Pose.PALM || pose == Pose.FIST) {
+            // The pointer stays where it is, and nothing can be tapped by mistake
+            resetDwell(svc)
+
+            val next = pose == Pose.PALM
+            if (!poseFired && t - poseStartT >= holdMs && t - lastActionT >= cooldownMs) {
+                poseFired = true
+                lastActionT = t
+                lastActionName = if (next) "Next video" else "Previous video"
+                if (svc != null) {
+                    val w = screenW
+                    val h = screenH
+                    if (next) {
+                        svc.swipe(w * 0.5f, h * 0.82f, w * 0.5f, h * 0.18f, videoSwipeMs)
+                    } else {
+                        svc.swipe(w * 0.5f, h * 0.18f, w * 0.5f, h * 0.82f, videoSwipeMs)
+                    }
+                    svc.toast(lastActionName)
+                }
+            }
+
+            HandState.setGesture(
+                if (t - lastActionT < 2500 && lastActionName.isNotEmpty()) lastActionName
+                else if (next) "Open palm (hold)"
+                else "Fist (hold)"
+            )
+            return
+        }
+
+        // ---------- Pointer and pinch ----------
+
+        // Name shown on the Live preview screen and in the notification
+        HandState.setGesture(
+            when {
+                t - lastActionT < 2500 && lastActionName.isNotEmpty() -> lastActionName
+                pinched && dragging -> "Dragging"
+                pinching -> "Pinch"
+                dwellActive && !dwellLocked && t - dwellStartT >= dwellShowMs -> "Hold still to tap"
+                pose == Pose.OTHER -> "Other"
+                else -> "Pointing"
+            }
+        )
+
+        // Without Accessibility we cannot move the pointer or tap
+        if (svc == null) return
+
+        val nx = ((tip.x() - x0) / (x1 - x0)).coerceIn(0f, 1f)
+        val ny = ((tip.y() - y0) / (y1 - y0)).coerceIn(0f, 1f)
+        val px = (fx.filter(nx.toDouble(), t) * screenW).toFloat()
+        val py = (fy.filter(ny.toDouble(), t) * screenH).toFloat()
+
+        // The pointer follows the fingertip only while NOT pinching.
+        // A pinch moves the fingertip, so the pointer is held where it was before.
+        if (!pinching) {
+            svc.movePointer(px, py)
+            history.addLast(Triple(t, px, py))
+            while (history.isNotEmpty() && t - history.first().first > 600) history.removeFirst()
+        }
+
+        // ---------- Dwell click: keep the pointer still to tap ----------
+        if (AppSettings.dwellOn.value && !pinching) {
+            // The pointer may wobble a little and still count as "still"
+            val radius = (if (tremor) 0.11f else 0.07f) * screenW
+            val dwellMs = AppSettings.dwellMs.value.toLong()
+
+            if (!dwellActive || hypot(px - dwellX, py - dwellY) > radius) {
+                // Started, or moved away: begin again from here
+                dwellActive = true
+                dwellLocked = false
+                dwellX = px
+                dwellY = py
+                dwellStartT = t
+                svc.setDwellProgress(0f)
+            } else if (!dwellLocked) {
+                val elapsed = t - dwellStartT
+                if (elapsed >= dwellMs) {
+                    // Tapped. Move the pointer away to tap again.
+                    dwellLocked = true
+                    svc.setDwellProgress(0f)
+                    svc.tap(dwellX, dwellY)
+                    svc.toast("Tap")
+                    lastActionT = t
+                    lastActionName = "Dwell tap"
+                } else if (elapsed >= dwellShowMs) {
+                    svc.setDwellProgress(elapsed.toFloat() / dwellMs)
+                }
+            }
+        } else {
+            resetDwell(svc)
+        }
+
+        // ---------- Pinch: tap when released, or hold and move the hand to scroll ----------
+        if (!pinched && pinchSignal) {
+            pinched = true
+            dragging = false
+            notPinchFrames = 0
+            pinchStartT = t
+
+            // The tap goes where the pointer was just before the pinch began
+            val last = history.lastOrNull()
+            startX = last?.second ?: px
+            startY = last?.third ?: py
+
+            // The palm, not the fingertip, decides whether this is a scroll
+            anchorX = lm[9].x()
+            anchorY = lm[9].y()
+
+            svc.movePointer(startX, startY)
+            svc.setPinched(true)
+        } else if (pinched) {
+            val dx = (lm[9].x() - anchorX) / (x1 - x0) * screenW
+            val dy = (lm[9].y() - anchorY) / (y1 - y0) * screenH
+            if (!dragging && hypot(dx, dy) > dragThreshold * screenW) {
+                dragging = true
+            }
+            val endX = (startX + dx).coerceIn(0f, screenW)
+            val endY = (startY + dy).coerceIn(0f, screenH)
+
+            // Wait for two frames that are not a pinch before letting go
+            if (stillPinching) notPinchFrames = 0 else notPinchFrames++
+
+            if (notPinchFrames >= 2) {
+                pinched = false
+                svc.setPinched(false)
+
+                // A real scroll needs a clear movement. A small wobble is just a tap.
+                val travel = hypot(endX - startX, endY - startY)
+                if (dragging && travel > 0.10f * screenW) {
+                    svc.swipe(startX, startY, endX, endY, 300)
+                    svc.toast("Scroll")
+                } else if (t - pinchStartT < maxTapMs) {
+                    svc.tap(startX, startY)
+                    svc.toast("Tap")
+                    lastActionT = t
+                    lastActionName = "Tap"
+                }
+                dragging = false
+                notPinchFrames = 0
+                history.clear()
+            }
+        }
+    }
+
+    // ---------- Hand pose detection (the simple rules) ----------
+
+    private fun dist(a: NormalizedLandmark, b: NormalizedLandmark) =
+        hypot(a.x() - b.x(), a.y() - b.y())
+
+    /** A finger is straight when its tip is clearly farther from the wrist than its middle joint. */
+    private fun extended(lm: List<NormalizedLandmark>, tip: Int, pip: Int): Boolean =
+        dist(lm[0], lm[tip]) > dist(lm[0], lm[pip]) * 1.15f
+
+    private fun detectPose(lm: List<NormalizedLandmark>): Pose {
+        val index = extended(lm, 8, 6)
+        val middle = extended(lm, 12, 10)
+        val ring = extended(lm, 16, 14)
+        val pinky = extended(lm, 20, 18)
+        val count = listOf(index, middle, ring, pinky).count { it }
+
+        // Open palm: index, middle and ring straight, plus at least one more
+        if (index && middle && ring && count >= 3) return Pose.PALM
+
+        // Fist: all four curled, and the index tip tucked in
+        val indexTucked = dist(lm[0], lm[8]) < dist(lm[0], lm[5]) * 1.15f
+        if (count == 0 && indexTucked) return Pose.FIST
+
+        return if (index) Pose.POINT else Pose.OTHER
+    }
+
+    // ---------- Game hand mode ----------
+
+    /**
+     * A quick move of the hand left, right, up or down
+     * becomes a swipe on the screen (for games like Subway Surfers).
+     */
+    private fun handleGame(lm: List<NormalizedLandmark>, t: Long, svc: AirAccessibilityService?) {
+        val palm = lm[9]
+        trail.addLast(Triple(t, palm.x(), palm.y()))
+        while (trail.isNotEmpty() && t - trail.first().first > 450) trail.removeFirst()
+
+        // Wait a moment after each swipe so one move gives one swipe
+        if (t - lastSwipeT < 700) {
+            HandState.setGesture("Game mode")
+            return
+        }
+        if (trail.size < 2) {
+            HandState.setGesture("Game mode")
+            return
+        }
+
+        val first = trail.first()
+        val dx = palm.x() - first.second
+        val dy = palm.y() - first.third
+        val horizontal = abs(dx) > 0.16f && abs(dx) > abs(dy) * 1.5f
+        val vertical = abs(dy) > 0.14f && abs(dy) > abs(dx) * 1.5f
+
+        val name = when {
+            horizontal && dx < 0 -> "Swipe left"
+            horizontal && dx > 0 -> "Swipe right"
+            vertical && dy < 0 -> "Swipe up"
+            vertical && dy > 0 -> "Swipe down"
+            else -> null
+        }
+
+        if (name == null) {
+            HandState.setGesture("Game mode")
+            return
+        }
+
+        HandState.setGesture(name)
+        lastSwipeT = t
+        trail.clear()
+        if (svc == null) return
+
+        val w = screenW
+        val h = screenH
+        when (name) {
+            "Swipe left" -> svc.swipe(w * 0.8f, h * 0.5f, w * 0.2f, h * 0.5f, 120)
+            "Swipe right" -> svc.swipe(w * 0.2f, h * 0.5f, w * 0.8f, h * 0.5f, 120)
+            "Swipe up" -> svc.swipe(w * 0.5f, h * 0.70f, w * 0.5f, h * 0.30f, 120)
+            "Swipe down" -> svc.swipe(w * 0.5f, h * 0.30f, w * 0.5f, h * 0.70f, 120)
+        }
+    }
+
+    private fun handLost(svc: AirAccessibilityService) {
+        if (pinched) {
+            pinched = false
+            dragging = false
+            svc.setPinched(false)
+        }
+        notPinchFrames = 0
+        resetDwell(svc)
+        svc.hidePointer()
+        fx.reset()
+        fy.reset()
+        history.clear()
+    }
+}
