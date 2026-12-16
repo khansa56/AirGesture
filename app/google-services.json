@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "780669590365",
+    "project_id": "airgesture-9fb63",
+    "storage_bucket": "airgesture-9fb63.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:780669590365:android:6dba85641f0334135166b4",
+        "android_client_info": {
+          "package_name": "com.khansa.airgesture"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "780669590365-agoun02873ps1r2fksdt8dmgr0iv0fnk.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.khansa.airgesture",
+            "certificate_hash": "746972b04e492b9e0f1ba42576d592f528270f6f"
+          }
+        },
+        {
+          "client_id": "780669590365-m8uklsetjrun65gm1vec6dmmhg7dlon8.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCwTBEzbFm3jT6clR-MDSPe0s--51m2-q0"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "780669590365-m8uklsetjrun65gm1vec6dmmhg7dlon8.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

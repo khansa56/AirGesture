@@ -1,116 +1,235 @@
 package com.example.airgesture.auth
 
+import android.app.Activity
 import android.content.Context
-import android.content.SharedPreferences
+import androidx.credentials.ClearCredentialStateRequest
+import androidx.credentials.CredentialManager
+import androidx.credentials.CustomCredential
+import androidx.credentials.GetCredentialRequest
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.NoCredentialException
+import com.google.android.gms.tasks.Task
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.GoogleAuthProvider
+import com.google.firebase.auth.userProfileChangeRequest
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import java.security.MessageDigest
-import java.security.SecureRandom
-import java.util.Base64
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
-data class UserProfile(val name: String, val email: String, val isGuest: Boolean)
+data class UserProfile(
+    val name: String,
+    val email: String,
+    val isGuest: Boolean
+)
 
-/**
- * Accounts that live on this phone. Passwords are never saved as typed:
- * only a salted hash is kept. Firebase can replace this later without
- * changing the screens.
- */
 object AuthManager {
 
-    private var prefs: SharedPreferences? = null
+    private val auth: FirebaseAuth by lazy {
+        FirebaseAuth.getInstance()
+    }
+
+    private var appContext: Context? = null
 
     private val _user = MutableStateFlow<UserProfile?>(null)
-
-    /** The signed-in user, or null when nobody is signed in. */
     val user: StateFlow<UserProfile?> = _user
 
-    /** Call once when the app starts. It is safe to call many times. */
     fun init(context: Context) {
-        if (prefs != null) return
-        val p = context.applicationContext.getSharedPreferences("airgesture_auth", Context.MODE_PRIVATE)
-        prefs = p
+        appContext = context.applicationContext
+        val current = auth.currentUser
 
-        // Bring back the last session
-        when {
-            p.getBoolean("session_guest", false) ->
-                _user.value = UserProfile("Guest", "", true)
-            else -> {
-                val email = p.getString("session_email", null)
-                if (email != null) {
-                    val name = p.getString("name_$email", null)
-                    if (name != null) _user.value = UserProfile(name, email, false)
+        _user.value = current?.let {
+            UserProfile(
+                it.displayName?.takeIf { n -> n.isNotBlank() }
+                    ?: it.email?.substringBefore("@")
+                    ?: "User",
+                it.email ?: "",
+                it.isAnonymous
+            )
+        }
+    }
+
+    fun signUp(
+        name: String,
+        email: String,
+        password: String,
+        onResult: (String?) -> Unit
+    ) {
+        auth.createUserWithEmailAndPassword(email.trim(), password)
+            .addOnCompleteListener { task ->
+                if (task.isSuccessful) {
+                    val profile = userProfileChangeRequest {
+                        displayName = name.trim()
+                    }
+
+                    auth.currentUser?.updateProfile(profile)
+                        ?.addOnCompleteListener {
+                            val current = auth.currentUser
+                            _user.value = UserProfile(
+                                name.trim(),
+                                current?.email ?: email.trim(),
+                                false
+                            )
+                            onResult(null)
+                        } ?: run {
+                        onResult("Account created, but profile could not be updated.")
+                    }
+                } else {
+                    onResult(
+                        task.exception?.localizedMessage
+                            ?: "Account could not be created"
+                    )
+                }
+            }
+    }
+
+    fun signIn(
+        email: String,
+        password: String,
+        onResult: (String?) -> Unit
+    ) {
+        auth.signInWithEmailAndPassword(email.trim(), password)
+            .addOnCompleteListener { task ->
+                if (task.isSuccessful) {
+                    val current = auth.currentUser
+                    _user.value = UserProfile(
+                        current?.displayName?.takeIf { it.isNotBlank() }
+                            ?: current?.email?.substringBefore("@")
+                            ?: "User",
+                        current?.email ?: email.trim(),
+                        false
+                    )
+                    onResult(null)
+                } else {
+                    onResult(
+                        task.exception?.localizedMessage ?: "Login failed"
+                    )
+                }
+            }
+    }
+
+    /**
+     * Returns null when sign-in worked, or a message to show to the user.
+     *
+     * It uses the "Sign in with Google" button flow (GetSignInWithGoogleOption).
+     * The old One Tap option (GetGoogleIdOption) gets blocked by Google after a few
+     * tries and shows: 16: [28439] User disabled the feature.
+     */
+    suspend fun signInWithGoogle(activity: Activity): String? {
+        val webClientId = try {
+            activity.getString(com.example.airgesture.R.string.default_web_client_id)
+        } catch (e: Exception) {
+            return "Web client ID is missing. In Firebase turn on Google sign-in, add " +
+                    "SHA-1, then download google-services.json again."
+        }
+
+        val request = GetCredentialRequest.Builder()
+            .addCredentialOption(GetSignInWithGoogleOption.Builder(webClientId).build())
+            .build()
+
+        val credentialManager = CredentialManager.create(activity)
+
+        var attempt = 0
+        while (true) {
+            attempt++
+            try {
+                val result = credentialManager.getCredential(
+                    context = activity,
+                    request = request
+                )
+
+                val credential = result.credential
+                if (
+                    credential !is CustomCredential ||
+                    credential.type != GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+                ) {
+                    return "Google account credential was not received."
+                }
+
+                val googleCredential = GoogleIdTokenCredential.createFrom(credential.data)
+                val firebaseCredential = GoogleAuthProvider.getCredential(
+                    googleCredential.idToken,
+                    null
+                )
+
+                auth.signInWithCredential(firebaseCredential).awaitResult()
+
+                val current = auth.currentUser
+                _user.value = UserProfile(
+                    current?.displayName?.takeIf { it.isNotBlank() }
+                        ?: current?.email?.substringBefore("@")
+                        ?: "Google User",
+                    current?.email ?: "",
+                    false
+                )
+                return null
+
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: GetCredentialCancellationException) {
+                return "Sign-in was cancelled."
+            } catch (e: NoCredentialException) {
+                return "No Google account found on this phone. Add one in Settings."
+            } catch (e: GetCredentialException) {
+                // Google sometimes refuses the first tries (error 16). Try again quietly.
+                if (attempt < 3) {
+                    delay(800)
+                    continue
+                }
+                val text = e.message ?: ""
+                return if (text.contains("28439") || text.contains("User disabled")) {
+                    "Google paused sign-in on this phone. Wait 1 minute and try again. " +
+                            "If it keeps happening, check SHA-1 and the Web client ID in Firebase."
+                } else {
+                    "Google sign-in failed: ${e.message ?: e.type}"
+                }
+            } catch (e: Exception) {
+                return e.localizedMessage ?: "Google sign-in failed."
+            }
+        }
+    }
+
+    fun signInAsGuest() {
+        _user.value = UserProfile("Guest", "", true)
+    }
+
+    fun signOut() {
+        auth.signOut()
+        _user.value = null
+
+        // Forget the chosen Google account so the picker appears again next time
+        val ctx = appContext
+        if (ctx != null) {
+            CoroutineScope(Dispatchers.Main).launch {
+                try {
+                    CredentialManager.create(ctx)
+                        .clearCredentialState(ClearCredentialStateRequest())
+                } catch (e: Exception) {
+                    // Nothing to clear
                 }
             }
         }
     }
 
-    /** Returns an error message, or null when the account was created. */
-    fun signUp(name: String, email: String, password: String): String? {
-        val p = prefs ?: return "Something went wrong. Please restart the app"
-        val key = email.trim().lowercase()
-        if (p.contains("hash_$key")) return "An account with this email already exists"
-
-        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        p.edit()
-            .putString("name_$key", name.trim())
-            .putString("salt_$key", Base64.getEncoder().encodeToString(salt))
-            .putString("hash_$key", hash(password, salt))
-            .apply()
-
-        startSession(key, name.trim())
-        return null
-    }
-
-    /** Returns an error message, or null when signed in. */
-    fun signIn(email: String, password: String): String? {
-        val p = prefs ?: return "Something went wrong. Please restart the app"
-        val key = email.trim().lowercase()
-
-        val saltText = p.getString("salt_$key", null)
-        val saved = p.getString("hash_$key", null)
-        if (saltText == null || saved == null) return "No account found with this email"
-
-        val salt = Base64.getDecoder().decode(saltText)
-        val attempt = hash(password, salt)
-        val same = MessageDigest.isEqual(attempt.toByteArray(), saved.toByteArray())
-        if (!same) return "Wrong password"
-
-        startSession(key, p.getString("name_$key", "User") ?: "User")
-        return null
-    }
-
-    fun signInAsGuest() {
-        prefs?.edit()
-            ?.putBoolean("session_guest", true)
-            ?.remove("session_email")
-            ?.apply()
-        _user.value = UserProfile("Guest", "", true)
-    }
-
-    /** Google sign-in needs Firebase, which is added at the end. */
-    fun signInWithGoogle(): String =
-        "Google sign-in is coming soon. Please use email or continue as guest"
-
-    fun signOut() {
-        prefs?.edit()
-            ?.remove("session_email")
-            ?.remove("session_guest")
-            ?.apply()
-        _user.value = null
-    }
-
-    private fun startSession(email: String, name: String) {
-        prefs?.edit()
-            ?.putString("session_email", email)
-            ?.putBoolean("session_guest", false)
-            ?.apply()
-        _user.value = UserProfile(name, email, false)
-    }
-
-    private fun hash(password: String, salt: ByteArray): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        digest.update(salt)
-        val bytes = digest.digest(password.toByteArray(Charsets.UTF_8))
-        return Base64.getEncoder().encodeToString(bytes)
-    }
+    private suspend fun <T> Task<T>.awaitResult(): T =
+        suspendCancellableCoroutine { continuation ->
+            addOnCompleteListener { task ->
+                if (task.isSuccessful) {
+                    continuation.resume(task.result)
+                } else {
+                    continuation.resumeWithException(
+                        task.exception ?: Exception("Authentication failed")
+                    )
+                }
+            }
+        }
 }
