@@ -32,7 +32,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
@@ -46,6 +45,8 @@ import com.example.airgesture.service.ControllerService
 fun ControllerScreen(mode: Mode, onBack: () -> Unit) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val textColor = MaterialTheme.colorScheme.onBackground
+
     var accessibilityOn by remember { mutableStateOf(AirAccessibilityService.instance != null) }
     var running by remember { mutableStateOf(ControllerService.running) }
     val handGame by GameSettings.handGame.collectAsState()
@@ -64,13 +65,13 @@ fun ControllerScreen(mode: Mode, onBack: () -> Unit) {
     Column(
         Modifier
             .fillMaxSize()
-            .background(Navy)
+            .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding()
             .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(24.dp)
     ) {
-        Text("Controller", style = MaterialTheme.typography.headlineLarge, color = Color.White)
+        Text("Controller", style = MaterialTheme.typography.headlineLarge, color = textColor)
         Text(mode.title, color = MutedText)
         Spacer(Modifier.height(20.dp))
 
@@ -104,7 +105,7 @@ fun ControllerScreen(mode: Mode, onBack: () -> Unit) {
                 Text(
                     "Game mode",
                     style = MaterialTheme.typography.titleMedium,
-                    color = Color.White,
+                    color = textColor,
                 )
                 Text(
                     "Swipe your hand left, right, up or down to play",
@@ -133,7 +134,7 @@ fun ControllerScreen(mode: Mode, onBack: () -> Unit) {
                 .border(1.dp, CardBorder, shape)
                 .padding(16.dp)
         ) {
-            Text("Hand signs", style = MaterialTheme.typography.titleMedium, color = Color.White)
+            Text("Hand signs", style = MaterialTheme.typography.titleMedium, color = textColor)
             Spacer(Modifier.height(10.dp))
             SignRow("Index finger", "Move the pointer")
             SignRow("Pinch", "Tap")
